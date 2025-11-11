@@ -59,6 +59,13 @@ def parse_args(input_args=None):
         help="Path to pretrained model or model identifier from huggingface.co/models.",
     )
     parser.add_argument(
+        "--pretrained_transformer_name_or_path",
+        type=str,
+        default=None,
+        required=True,
+        help="Path to pretrained model or model identifier from huggingface.co/models.",
+    )
+    parser.add_argument(
         "--revision",
         type=str,
         default=None,
@@ -347,10 +354,16 @@ class CustomImageDataset(Dataset):
 
     def __getitem__(self, idx):
         try:
+
             batch = {}
             f = load_file(self.images[idx][:self.images[idx].rfind('.')] + '_latent_code.safetensors')
-            batch['latent_codes_mean'] = f['mean']
-            batch['latent_codes_std'] = f['std']
+
+            batch['img_latents_mean'] = f['img_latents_mean']
+            batch['img_latents_std'] = f['img_latents_std']
+            batch['masked_img_latents_mean'] = f['masked_img_latents_mean']
+            batch['masked_img_latents_std'] = f['masked_img_latents_std']
+            batch['mask_latents'] = f['mask_latents']
+
             prompt_embeds_path = self.images[idx][:self.images[idx].rfind('.')] + '_prompt_embed.safetensors'
             generated_prompt_embeds_path = self.images[idx][:self.images[idx].rfind('.')] + '_generated_prompt_embed.safetensors'
             if (not os.path.exists(generated_prompt_embeds_path) or random.random() < self.real_prompt_ratio) and os.path.exists(prompt_embeds_path):
@@ -425,7 +438,7 @@ def main(args):
         variant=args.variant,
     )
     transformer = FluxTransformer2DModel.from_pretrained(
-        args.pretrained_model_name_or_path, subfolder="transformer", revision=args.revision, variant=args.variant
+        args.pretrained_transformer_name_or_path, revision=args.revision, variant=args.variant
     )
 
     attn_processors = {}
@@ -722,21 +735,56 @@ def main(args):
             text_ids = torch.zeros(prompt_embeds.shape[1], 3, device=accelerator.device, dtype=weight_dtype)
 
             with torch.no_grad():
-                mean = batch['latent_codes_mean'].to(dtype=weight_dtype)
-                std = batch['latent_codes_std'].to(dtype=weight_dtype)
-                sample = torch.randn_like(mean)
-                model_input = mean + std * sample
-                model_input = (model_input - vae_config_shift_factor) * vae_config_scaling_factor
+
+            #                 {
+            #     'img_latents_mean': img_latents_mean, 'img_latents_std': img_latents_std,
+            #     'masked_img_latents_mean': masked_img_latents_mean, 'masked_img_latents_std': masked_img_latents_std,
+            #     'mask_latents': mask,
+            # },
+
+
+                sample = torch.randn_like(img_latents_mean)
+
+                # sample input masked image
+                masked_img_latents_mean = batch['masked_img_latents_mean'].to(dtype=weight_dtype)
+                masked_img_latents_std = batch['masked_img_latents_std'].to(dtype=weight_dtype)
+                masked_img_latents= masked_img_latents_mean + masked_img_latents_std * sample
+                masked_img_latents = (masked_img_latents - vae_config_shift_factor) * vae_config_scaling_factor
+                masked_img_latents = FluxPipeline._pack_latents(
+                    masked_img_latents,
+                    batch_size=masked_img_latents.shape[0],
+                    num_channels_latents=masked_img_latents.shape[1],
+                    height=masked_img_latents.shape[2],
+                    width=masked_img_latents.shape[3],
+                )
+
+                mask_latents = batch['mask_latents'].to(dtype=weight_dtype)
+                mask_latents = FluxPipeline._pack_latents(
+                    mask_latents,
+                    batch_size=mask_latents.shape[0],
+                    num_channels_latents=mask_latents.shape[1],
+                    height=mask_latents.shape[2],
+                    width=mask_latents.shape[3],
+                )
+
+                masked_img_latents = torch.cat((masked_img_latents, mask_latents), dim=-1)
+
+                # sample input image
+                img_latents_mean = batch['img_latents_mean'].to(dtype=weight_dtype)
+                img_latents_std = batch['img_latents_std'].to(dtype=weight_dtype)
+                img_sampled = img_latents_mean + img_latents_std * sample
+                model_input = (img_sampled - vae_config_shift_factor) * vae_config_scaling_factor
                 
                 vae_scale_factor = 2 ** (len(vae_config_block_out_channels))
 
                 latent_image_ids = FluxPipeline._prepare_latent_image_ids(
-                    model_input.shape[0],
-                    model_input.shape[2],
-                    model_input.shape[3],
+                    img_sampled.shape[0],
+                    img_sampled.shape[2],
+                    img_sampled.shape[3],
                     accelerator.device,
                     weight_dtype,
                 )
+
                 # Sample noise that we'll add to the latents
                 noise = torch.randn_like(model_input)
                 bsz = model_input.shape[0]
@@ -774,7 +822,7 @@ def main(args):
                     guidance = None
 
             model_pred = transformer(
-                hidden_states=packed_noisy_model_input,
+                hidden_states=torch.cat((packed_noisy_model_input, masked_img_latents), dim=-1),
                 # YiYi notes: divide it by 1000 for now because we scale it by 1000 in the transforme rmodel (we should not keep it but I want to keep the inputs same for the model for testing)
                 timestep=timesteps / 1000,
                 guidance=guidance,

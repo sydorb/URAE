@@ -119,7 +119,13 @@ def convert_model(model: nn.Module, splits: int = 4, sequential: bool=True) -> n
                 if isinstance(submodule, nn.Conv2d) and submodule.kernel_size[0] > 1 and submodule.kernel_size[1] > 1:
                     setattr(module, subname, PatchConv2d(splits=splits, sequential=sequential, conv2d=submodule))
         return model
+    
+def _pack_latents(latents, batch_size, num_channels_latents, height, width):
+    latents = latents.view(batch_size, num_channels_latents, height // 2, 2, width // 2, 2)
+    latents = latents.permute(0, 2, 4, 1, 3, 5)
+    latents = latents.reshape(batch_size, (height // 2) * (width // 2), num_channels_latents * 4)
 
+    return latents
 
 def main(args):
     if torch.cuda.is_available():
@@ -155,13 +161,51 @@ def main(args):
             img = resize(img, args.resolution)
         img = torch.from_numpy((np.array(img) / 127.5) - 1)
         img = img.permute(2, 0, 1)
+
+        H, W = img.shape[-2:]
+        mask = torch.zeros((H, W))
+        mask[:, W // 2:] = 1.0  # left half 0, right half 1
+        mask = mask.unsqueeze(0)  # [1, H, W]
+
+        img_masked = img * (1 - mask)
+
         with torch.no_grad():
+
             img = img.unsqueeze(0)
-            data = vae.encode(img.to(device, vae.dtype)).latent_dist
-            mean = data.mean[0].cpu().data
-            std = data.std[0].cpu().data
+            img_data = vae.encode(img.to(device, vae.dtype)).latent_dist
+            img_latents_mean = img_data.mean[0].cpu().data
+            img_latents_std = img_data.std[0].cpu().data
+
+
+            img_masked = img_masked.unsqueeze(0)
+            masked_img_data = vae.encode(img_masked.to(device, vae.dtype)).latent_dist
+            masked_img_latents_mean = masked_img_data.mean[0].cpu().data
+            masked_img_latents_std = masked_img_data.std[0].cpu().data
+
+
+            vae_scale_factor = 2 ** (len(vae.config.block_out_channels)-1) # 16
+            height = 2 * (int(H) // (vae_scale_factor * 2))
+            width = 2 * (int(W) // (vae_scale_factor * 2))
+            mask = mask.view(
+                height, vae_scale_factor, width, vae_scale_factor
+            )  # batch_size, height, 8, width, 8
+            mask = mask.permute(1, 3, 0, 2)  # batch_size, 8, 8, height, width
+            mask = mask.reshape(
+                vae_scale_factor * vae_scale_factor, height, width
+            )  # batch_size, 8*8, height, width
+            mask = mask.to(dtype=dtype)
+
+
+        print(f"{img_latents_mean.shape}")
+        print(f"{masked_img_latents_mean.shape}")
+        print(f"{mask.shape}")
+
         save_file(
-            {'mean': mean, 'std': std},
+            {
+                'img_latents_mean': img_latents_mean, 'img_latents_std': img_latents_std,
+                'masked_img_latents_mean': masked_img_latents_mean, 'masked_img_latents_std': masked_img_latents_std,
+                'mask_latents': mask,
+            },
             output_path
         )
 
